@@ -394,6 +394,20 @@ class DayStatus:
     def label(self) -> str:
         return f"{format_hours(self.logged_seconds)}/{format_hours(self.target_seconds)}h"
 
+    @property
+    def deviation(self) -> str:
+        """The gap to the target in words, so under and over are not told by color alone."""
+        gap = self.logged_seconds - self.target_seconds
+        if self.state == "under":
+            return f"−{format_duration(-gap)}"
+        if self.state == "over":
+            return f"+{format_duration(gap)}"
+        return ""
+
+    @property
+    def full_label(self) -> str:
+        return f"{self.label} {self.deviation}".strip()
+
 
 def day_status(day: date, logged_seconds: int, target_seconds: int, today: date) -> DayStatus:
     if logged_seconds > target_seconds:

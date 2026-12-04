@@ -13,6 +13,10 @@ graph_token*.json
 dist/
 *.zip
 
+# unslop-anything agent skill and its review reports
+.github/skills/unslop-anything/
+.unslop-anything/
+
 # OS / editor
 .DS_Store
 Thumbs.db

@@ -11,7 +11,9 @@ import asyncio
 import calendar
 import hashlib
 import html
+import json
 import re
+import uuid
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -346,6 +348,13 @@ class Busy:
         self.dialog.delete()
 
 
+def icon_line(icon: str, text: str, classes: str = "", color: str | None = None) -> None:
+    """A status line with a Quasar icon in front instead of an emoji."""
+    with ui.row().classes("items-center no-wrap gap-1"):
+        ui.icon(icon, size="xs", color=color).props('aria-hidden="true"')
+        ui.label(text).classes(classes)
+
+
 # --------------------------------------------------------------------------- #
 # login
 # --------------------------------------------------------------------------- #
@@ -362,7 +371,7 @@ def login_page() -> None:
             ui.label("TimeCheat").classes("text-2xl font-bold")
             ui.space()
             ui.button(icon="power_settings_new", on_click=lambda: quit_app(page_root, 0)).props(
-                "flat round dense color=grey-7"
+                'flat round dense color=grey-7 aria-label="Quit TimeCheat"'
             ).tooltip("Quit TimeCheat")
         ui.label("Log in to Jira").classes("text-grey-7")
         if STATE.demo:
@@ -458,6 +467,8 @@ class MainPage:
         # Issue time requests in flight, and issues whose time could not be read (not asked again).
         self._time_requests: set[str] = set()
         self._time_failed: set[str] = set()
+        self._undo_pending: dict[str, Worklog] = {}
+        ui.on("tc_undo", self._undo_delete)
         ui.query(".nicegui-content").classes("p-0 gap-0")
         self.root = ui.column().classes("w-full h-screen no-wrap gap-0 p-0")
         with self.root:
@@ -489,18 +500,20 @@ class MainPage:
                 month_options(date.today()), value=month_key(*self.s.month), label="Month",
                 on_change=self._on_month_select,
             ).props("dark dense options-dense outlined").classes("w-44")
-            ui.button(icon="today", on_click=self._go_today).props("flat round dense color=white").tooltip("Today")
+            ui.button(icon="today", on_click=self._go_today).props(
+                'flat round dense color=white aria-label="Today"'
+            ).tooltip("Today")
             self.project_select = ui.select(
                 {}, label="Jira project", with_input=True, on_change=self._on_project_select,
             ).props("dark dense options-dense outlined").classes("w-72")
             self.cache_button = ui.button(icon="sync", on_click=self._refresh_project_cache).props(
-                "flat round dense color=white"
+                'flat round dense color=white aria-label="Refresh the issue cache"'
             )
             with self.cache_button:
                 self.cache_tooltip = ui.tooltip("Refresh the issue cache of the selected project")
-            ui.button(icon="refresh", on_click=self._reload_month).props("flat round dense color=white").tooltip(
-                "Reload this month's worklogs from Jira"
-            )
+            ui.button(icon="refresh", on_click=self._reload_month).props(
+                'flat round dense color=white aria-label="Reload this month from Jira"'
+            ).tooltip("Reload this month's worklogs from Jira")
             ui.space()
             self.pending_button = ui.button("Pending", icon="pending_actions", on_click=self._pending_dialog).props(
                 "flat no-caps color=white"
@@ -511,20 +524,24 @@ class MainPage:
                 "color=positive unelevated no-caps no-wrap"
             )
             ui.label(self.s.backend.user.display_name if self.s.backend else "").classes("ml-2 text-sm whitespace-nowrap")
-            ui.button(icon="settings", on_click=self._settings_dialog).props("flat round dense color=white").tooltip(
-                "Settings"
-            )
+            ui.button(icon="settings", on_click=self._settings_dialog).props(
+                'flat round dense color=white aria-label="Settings"'
+            ).tooltip("Settings")
             ui.button(icon="power_settings_new", on_click=self._quit).props(
-                "flat round dense color=white"
+                'flat round dense color=white aria-label="Quit TimeCheat"'
             ).tooltip("Quit TimeCheat")
 
     def _build_day_header(self) -> None:
         with ui.row().classes("w-full items-center no-wrap gap-1 bg-white rounded-lg px-2 py-1"):
-            ui.button(icon="chevron_left", on_click=lambda: self._shift_day(-1)).props("flat round dense")
+            ui.button(icon="chevron_left", on_click=lambda: self._shift_day(-1)).props(
+                'flat round dense aria-label="Previous day"'
+            )
             with ui.column().classes("gap-0"):
                 self.day_label = ui.label().classes("text-base font-bold whitespace-nowrap")
                 self.day_note = ui.label().classes("text-xs text-grey-7")
-            ui.button(icon="chevron_right", on_click=lambda: self._shift_day(1)).props("flat round dense")
+            ui.button(icon="chevron_right", on_click=lambda: self._shift_day(1)).props(
+                'flat round dense aria-label="Next day"'
+            )
             ui.space()
             self.day_chip = ui.chip("", icon="schedule").props("dense square")
             with ui.button("Outlook", icon="event_available", on_click=self._get_outlook_events).props(
@@ -536,9 +553,9 @@ class MainPage:
             )
             self.token_chip.tooltip("Outlook (Microsoft Graph) token lifetime – click to paste a new token")
             self.token_chip.visible = False
-            ui.button(icon="content_copy", on_click=self._copy_day_dialog).props("flat round dense").tooltip(
-                "Copy the entries of another day to this day"
-            )
+            ui.button(icon="content_copy", on_click=self._copy_day_dialog).props(
+                'flat round dense aria-label="Copy entries from another day"'
+            ).tooltip("Copy the entries of another day to this day")
         ui.timer(15, self._tick_token)
 
     def _month_options(self) -> dict[str, Any]:
@@ -767,7 +784,7 @@ class MainPage:
             classes = f"tc-{status.state}" + (" tc-selected" if day == s.day else "")
             day_info[day.isoformat()] = {
                 "cls": classes,
-                "label": status.label if status.target_seconds or logged else "",
+                "label": status.full_label if status.target_seconds or logged else "",
                 "note": html.escape(s.work_calendar.holiday_name(day) or ""),
             }
             month_events.extend(self._event(p, compact=True, pending_seconds=pending_seconds) for p in placed)
@@ -780,7 +797,7 @@ class MainPage:
         status = day_status(s.day, logged, s.work_calendar.target_seconds(s.day), today)
         self.day_label.text = f"{s.day:%a, %d %b %Y}"
         self.day_note.text = s.work_calendar.holiday_name(s.day) or ("Working day" if status.target_seconds else "Weekend")
-        self.day_chip.text = status.label
+        self.day_chip.text = status.full_label
         self.day_chip.props(f"color={STATE_COLORS[status.state]} text-color=white")
 
         pending = len(s.timesheet.changes())
@@ -986,11 +1003,10 @@ class MainPage:
                     ui.space()
                     matched, source = s.match_for(meeting.series_id)
                     if source == MATCH_JIRA:
-                        ui.label(f"🔗 iCalUId comment in Jira: {matched}").classes("text-xs text-grey-8")
+                        icon_line("link", f"iCalUId comment in Jira: {matched}", "text-xs text-grey-8", "grey-8")
                     elif source == MATCH_SESSION:
-                        ui.label(f"↺ remembered in this session: {matched} (not stored in Jira)").classes(
-                            "text-xs text-grey-8"
-                        )
+                        icon_line("history", f"remembered in this session: {matched} (not stored in Jira)",
+                                  "text-xs text-grey-8", "grey-8")
             with ui.row().classes("w-full items-center no-wrap gap-2"):
                 issue_select = ui.select(
                     self._issue_options(worklog.issue_key if worklog else None),
@@ -1111,6 +1127,7 @@ class MainPage:
         action = result[0]
         if action == "delete" and worklog is not None:
             timesheet.remove(worklog.uid)
+            self._offer_undo(f"Deleted {worklog.issue_key or 'entry'}", worklog)
         elif action == "revert" and worklog is not None:
             timesheet.revert(worklog.uid)
         elif action == "save":
@@ -1128,6 +1145,28 @@ class MainPage:
                 if meeting is not None and meeting.recurring and issue_key != worklog.issue_key:
                     await self._remember_series_choice(meeting, issue_key, worklog.uid)
         self.refresh()
+
+    def _offer_undo(self, message: str, removed: Worklog) -> None:
+        """A regular notification with an Undo action; ui.notify cannot call back into Python, so go via Quasar."""
+        token = uuid.uuid4().hex
+        self._undo_pending[token] = removed
+        options = {
+            "message": message, "position": "bottom", "type": "info", "timeout": 8000,
+            "actions": [{"label": "Undo", "color": "white", "aria-label": f"Undo: {message}"}],
+        }
+        # The handler is JS and cannot be sent as JSON, so it is attached here and emits a global event.
+        ui.run_javascript(
+            f"const o = {json.dumps(options)};"
+            f"o.actions[0].handler = () => emitEvent('tc_undo', {json.dumps(token)});"
+            "Quasar.Notify.create(o);"
+        )
+
+    def _undo_delete(self, event: GenericEventArguments) -> None:
+        token = event.args[0] if isinstance(event.args, (list, tuple)) else event.args
+        removed = self._undo_pending.pop(token, None)
+        if removed is not None:
+            self.s.timesheet.put(removed)
+            self.refresh()
 
     async def _remember_series_choice(self, meeting: MeetingRef, issue_key: str, uid: str) -> None:
         """A recurring meeting was assigned by hand: reuse the choice, in Jira if the user agrees."""
@@ -1238,7 +1277,7 @@ class MainPage:
                 ui.icon("key", size="1.5em", color="primary")
                 ui.label("Outlook access token").classes("text-lg font-bold")
                 ui.space()
-                help_button = ui.button(icon="help_outline").props("flat round dense")
+                help_button = ui.button(icon="help_outline").props('flat round dense aria-label="How do I get a token?"')
                 help_button.tooltip("How do I get a token?")
             if reason:
                 ui.label(reason).classes("text-orange-9 font-medium")
@@ -1347,7 +1386,7 @@ class MainPage:
         if not story_name:
             stories: list[Issue] = []
             ui.notify("No meeting story is set: automatic matching and sub-task creation are off. Set it in "
-                      "⚙ Settings.", type="info", timeout=8000)
+                      "Settings (gear icon in the header).", type="info", timeout=8000)
         else:
             try:
                 async with Busy(self.root, f'Looking for "{story_name}" in {project} …'):
@@ -1454,23 +1493,23 @@ class MainPage:
         with self.root, ui.dialog() as dialog, ui.card().classes("w-[640px] max-w-full gap-2"):
             ui.label(f"Outlook meetings · {day:%A, %d %B}").classes("text-lg font-bold")
             if created:
-                ui.label(f"✅ {len(created)} entries added"
-                         + (f" ({clipped} clipped to the free time)" if clipped else "")).classes("text-positive")
+                icon_line("check_circle", f"{len(created)} entries added"
+                          + (f" ({clipped} clipped to the free time)" if clipped else ""), "text-positive", "positive")
                 if rounded:
-                    ui.label(f"⏱ {rounded} ending a few minutes early rounded up to the half hour")
+                    icon_line("schedule", f"{rounded} ending a few minutes early rounded up to the half hour")
             else:
                 ui.label("No meeting fitted into the free time of this day.").classes("text-grey-8")
             if from_jira:
-                ui.label(f"🔗 {from_jira} matched via the iCalUId comment in Jira")
+                icon_line("link", f"{from_jira} matched via the iCalUId comment in Jira")
             if matched - from_jira:
-                ui.label(f"↺ {matched - from_jira} assigned from your earlier choice in this session "
-                         "(not stored in Jira)")
+                icon_line("history", f"{matched - from_jira} assigned from your earlier choice in this session "
+                          "(not stored in Jira)")
             if open_:
-                ui.label(f"⚠ {open_} still need a Jira issue – click them in the day view. Upload is blocked "
-                         "until they are assigned.").classes("text-orange-9")
+                icon_line("warning", f"{open_} still need a Jira issue – click them in the day view. Upload is "
+                          "blocked until they are assigned.", "text-orange-9", "orange-9")
             if s.project and s.meeting_story is None:
                 missing = (f'No "{s.settings.meeting_story}" story in {s.project}' if s.settings.meeting_story
-                           else "No meeting story is set in ⚙ Settings")
+                           else "No meeting story is set in Settings")
                 ui.label(f"{missing}: automatic matching and sub-task creation are off.").classes(
                     "text-xs text-grey-7"
                 )
@@ -1663,7 +1702,7 @@ class MainPage:
             )
             table.add_slot("body-cell-revert", """
                 <q-td :props="props">
-                  <q-btn flat dense round icon="undo" @click="$parent.$emit('revert', props.row.uid)">
+                  <q-btn flat dense round icon="undo" aria-label="Revert this change" @click="$parent.$emit('revert', props.row.uid)">
                     <q-tooltip>Revert this change</q-tooltip>
                   </q-btn>
                 </q-td>
@@ -1766,12 +1805,12 @@ class MainPage:
                         except Exception as error:  # noqa: BLE001
                             result = runner.finish(operation, None, error)
                     results.append(result)
-                    table.rows[index]["status"] = "✅ done" if result.ok else f"❌ {result.error}"
+                    table.rows[index]["status"] = "done" if result.ok else f"failed: {result.error}"
                     table.update()
                     progress.value = (index + 1) / len(plan)
                 failed = sum(1 for r in results if not r.ok)
                 status.text = (
-                    "All operations succeeded. 🎉" if not failed
+                    "All operations succeeded." if not failed
                     else f"{failed} of {len(plan)} operations failed; they stay pending so you can fix and retry."
                 )
                 status.classes(replace="text-positive" if not failed else "text-negative")

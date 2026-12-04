@@ -148,6 +148,14 @@ def test_day_status():
     assert day_status(date(2026, 10, 30), 3600, 8 * 3600, today).state == "under"
 
 
+def test_day_status_deviation_is_written_out():
+    today = date(2026, 10, 28)
+    assert day_status(today, int(6.5 * 3600), 8 * 3600, today).full_label == "6.5/8h −1h 30m"
+    assert day_status(today, 9 * 3600, 8 * 3600, today).full_label == "9/8h +1h"
+    assert day_status(today, 8 * 3600, 8 * 3600, today).full_label == "8/8h"
+    assert day_status(date(2026, 10, 30), 0, 8 * 3600, today).full_label == "0/8h"
+
+
 def test_formatting():
     assert format_hours(int(6.5 * 3600)) == "6.5"
     assert format_hours(8 * 3600) == "8"
